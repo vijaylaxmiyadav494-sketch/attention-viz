@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attention Visualizer</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --muted:#6b7280; --line:#e5e7eb; --accent:37,99,235; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111418; --fg:#e8eaed; --muted:#9aa0a6; --line:#2a2f36; --accent:96,165,250; } }
+  * { box-sizing:border-box }
+  body { margin:0 auto; padding:24px; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,sans-serif; max-width:960px }
+  h1 { font-size:22px; margin:0 0 4px } p.sub { margin:0 0 20px; color:var(--muted) }
+  form { display:flex; gap:8px }
+  input[type=text] { flex:1; padding:10px 12px; font-size:16px; border:1px solid var(--line); border-radius:8px; background:transparent; color:inherit }
+  button { padding:8px 14px; border:1px solid var(--line); border-radius:8px; background:transparent; color:inherit; cursor:pointer; font-size:14px }
+  button.primary { background:rgb(var(--accent)); border-color:transparent; color:#fff }
+  button.active { border-color:rgb(var(--accent)); box-shadow:inset 0 0 0 1px rgb(var(--accent)) }
+  .row { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; align-items:center } .row span { color:var(--muted); font-size:13px }
+  #translation { font-size:20px; margin:20px 0 4px } #info { min-height:24px; color:var(--muted); font-size:14px }
+  #error { color:#dc2626 }
+  .grid { display:grid; gap:2px; overflow-x:auto; padding:8px 0 }
+  .cell { height:34px; min-width:34px; border-radius:4px; cursor:crosshair; border:1px solid transparent }
+  .cell:hover { border-color:var(--fg) }
+  .col-label { writing-mode:vertical-rl; transform:rotate(180deg); text-align:left; padding:4px 0; font-size:13px; white-space:nowrap; align-self:end; justify-self:center }
+  .row-label { text-align:right; padding-right:8px; font-size:13px; align-self:center; white-space:nowrap }
+  .hl { font-weight:700; color:rgb(var(--accent)) }
+  .axis { font-size:12px; color:var(--muted) }
+</style>
+</head>
+<body>
+<h1>Attention Visualizer</h1>
+<p class="sub">English → French. Each row shows where the decoder looked while producing that output word.</p>
+
+<form id="form">
+  <input id="text" type="text" value="the cat is sleeping on the sofa ." autocomplete="off" aria-label="English sentence">
+  <button class="primary" type="submit">Translate</button>
+</form>
+<div class="row" id="examples"><span>Try:</span></div>
+
+<div id="error"></div>
+<div id="translation"></div>
+<div class="row" id="heads"></div>
+<div id="info">Hover over a cell to inspect an alignment.</div>
+<div class="axis">columns: source words &nbsp;·&nbsp; rows: generated words</div>
+<div id="grid" class="grid"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const EXAMPLES = ["i am hungry .", "where is the train station ?", "she is reading a book .", "we are going to the beach ."];
+let result = null, head = "avg";
+
+EXAMPLES.forEach(text => {
+  const b = Object.assign(document.createElement("button"), { type: "button", textContent: text });
+  b.onclick = () => { $("text").value = text; translate(); };
+  $("examples").append(b);
+});
+
+$("form").onsubmit = e => { e.preventDefault(); translate(); };
+
+async function translate() {
+  $("error").textContent = "";
+  try {
+    const res = await fetch("api/translate", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: $("text").value })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Request failed");
+    result = data; head = "avg";
+    $("translation").textContent = data.target.filter(t => t !== "<eos>").join(" ");
+    render();
+  } catch (err) { $("error").textContent = err.message; }
+}
+
+/** Attention matrix [target][source] for the selected head (or the mean over heads). */
+function matrix() {
+  const { attention, n_heads } = result;
+  if (head !== "avg") return attention[head];
+  return attention[0].map((row, t) => row.map((_, s) =>
+    attention.reduce((sum, h) => sum + h[t][s], 0) / n_heads));
+}
+
+function renderHeads() {
+  $("heads").replaceChildren(Object.assign(document.createElement("span"), { textContent: "View:" }));
+  ["avg", ...Array.from({ length: result.n_heads }, (_, i) => i)].forEach(h => {
+    const b = Object.assign(document.createElement("button"), {
+      type: "button", textContent: h === "avg" ? "Average" : `Head ${h + 1}` });
+    b.className = h === head ? "active" : "";
+    b.onclick = () => { head = h; render(); };
+    $("heads").append(b);
+  });
+}
+
+function render() {
+  renderHeads();
+  const m = matrix(), { source, target } = result;
+  const grid = $("grid");
+  grid.style.gridTemplateColumns = `auto repeat(${source.length}, minmax(34px, 1fr))`;
+  grid.replaceChildren(document.createElement("div"));
+  const colLabels = source.map(tok => {
+    const d = Object.assign(document.createElement("div"), { className: "col-label", textContent: tok });
+    grid.append(d); return d;
+  });
+  target.forEach((tok, t) => {
+    const label = Object.assign(document.createElement("div"), { className: "row-label", textContent: tok });
+    grid.append(label);
+    source.forEach((_, s) => {
+      const w = m[t][s], cell = document.createElement("div");
+      cell.className = "cell";
+      cell.style.background = `rgba(var(--accent), ${Math.min(1, w).toFixed(3)})`;
+      cell.title = `${tok} → ${source[s]}: ${w.toFixed(3)}`;
+      cell.onmouseenter = () => {
+        label.classList.add("hl"); colLabels[s].classList.add("hl");
+        $("info").textContent = `"${tok}" attends to "${source[s]}" with weight ${(w * 100).toFixed(1)}%`;
+      };
+      cell.onmouseleave = () => { label.classList.remove("hl"); colLabels[s].classList.remove("hl"); };
+      grid.append(cell);
+    });
+  });
+}
+
+translate();
+</script>
+</body>
+</html>
